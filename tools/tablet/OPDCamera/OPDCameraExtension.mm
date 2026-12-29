@@ -937,9 +937,9 @@ void handleFaceBridgeClient(int cfd) {
         const size_t payloadBytes = static_cast<size_t>(outW) * static_cast<size_t>(outH) * 3u;
         bgrBuf.resize(payloadBytes);
 
-        // Mirror horizontally to match OPDCameraStreamSource front selfie orientation & enrollment templates!
+        // Keep unmirrored to match OPDCameraStreamSource front camera orientation (#380) & enrollment templates.
         if (!opd_face::debayerRaw10ToUprightBgr(raw, info.width, info.height, info.stride, bl,
-                                                uprightRot, outW, outH, bgrBuf.data(), &isp, /*mirrorX=*/true)) {
+                                                uprightRot, outW, outH, bgrBuf.data(), &isp, /*mirrorX=*/false)) {
             continue;
         }
 
