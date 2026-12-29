@@ -56,14 +56,19 @@ final class OPDCurtainUIState: ObservableObject {
 
 final class OPDCurtainWindow: NSWindow {
     var onKeyEvent: ((NSEvent) -> Bool)?
-    var onDirectTouchEvent: ((NSEvent) -> Bool)?
+    var shouldSwallowPointerEvent: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .directTouch, let handler = onDirectTouchEvent, handler(event) {
-            return
+        switch event.type {
+        case .directTouch, .leftMouseDown, .leftMouseDragged, .leftMouseUp:
+            if let swallow = shouldSwallowPointerEvent, swallow(event) {
+                return
+            }
+        default:
+            break
         }
         super.sendEvent(event)
     }
@@ -81,6 +86,72 @@ final class OPDCurtainWindow: NSWindow {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+}
+
+/// Unconstrained borderless window for the oversized 2M x 2M seamless wallpaper rotation backdrop
+/// so AppKit never shifts or clips negative origins during 90/180/270-degree display rotation.
+final class OPDUncroppedBackdropWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
+/// Full-bleed aspect-fill wallpaper + scrim view hosted inside OPDUncroppedBackdropWindow.
+/// Eliminates BOTH desktop flash AND uncovered black strips during 90/180/270-degree rotations.
+final class OPDCurtainBackdropView: NSView {
+    private let wallpaperLayer = CALayer()
+    private let scrimLayer = CALayer()
+    private let blackLayer = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.15, alpha: 1.0).cgColor
+
+        wallpaperLayer.contentsGravity = .resizeAspectFill
+        wallpaperLayer.masksToBounds = true
+        wallpaperLayer.frame = bounds
+        layer?.addSublayer(wallpaperLayer)
+
+        scrimLayer.backgroundColor = NSColor(calibratedRed: 0.03, green: 0.05, blue: 0.10, alpha: 0.36).cgColor
+        scrimLayer.frame = bounds
+        layer?.addSublayer(scrimLayer)
+
+        blackLayer.backgroundColor = NSColor.black.cgColor
+        blackLayer.isHidden = true
+        blackLayer.frame = bounds
+        layer?.addSublayer(blackLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setWallpaperCG(_ cg: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        wallpaperLayer.contents = cg
+        wallpaperLayer.frame = bounds
+        scrimLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func setStaticBlack(_ enabled: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blackLayer.isHidden = !enabled
+        blackLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        wallpaperLayer.frame = bounds
+        scrimLayer.frame = bounds
+        blackLayer.frame = bounds
+        CATransaction.commit()
     }
 }
 
@@ -103,131 +174,69 @@ final class OPDCurtainInteractiveCanvas: NSView {
     var canStartSwipeDrag: (() -> Bool)?
     var canSwipeUpToPin: (() -> Bool)?
     var onTouchPing: (() -> Void)?
-    var onSwipeDragBegan: ((Double) -> Void)?
+    var onSwipeDragBegan: ((Double, String) -> Void)?
     var onSwipeDragMoved: ((Double, Double) -> Void)?
-    var onSwipeDragEnded: ((Double, Double) -> Void)?
+    var onSwipeDragEnded: ((Double, Double, String, Bool) -> Void)?
+    var onBottomBezelSwipeCommit: ((Double, Double) -> Void)?
     var onSwipeUpToPin: (() -> Void)?
 
     private var localMouseMonitor: Any?
-    private var trackingSwipe = false
-    private var trackingPinReveal = false
-    private var swipeEngaged = false
-    private var dragStartY: Double = 0
-    private var lastRawDy: Double = 0
-    private var lastDirectTouchTs: Double = 0
-    fileprivate var activeDirectTouchIdentity: (any NSObjectProtocol & NSCopying)?
+    private var mouseTrackingSwipe = false
+    private var mouseTrackingPinReveal = false
+    private var mouseSwipeEngaged = false
+    private var mouseDragStartY: Double = 0
+    private var mouseLastRawDy: Double = 0
+    var touchTracker = OPDCurtainTouchTracker()
 
-    /// Window-level macOS 27 Direct MultiTouch handler called from OPDCurtainWindow.sendEvent(_:)
-    /// BEFORE hitTest / NSHostingView subviews, so 1-finger upward swipe works across 100% of the screen!
-    /// Returns true when swipe drag is engaged (consuming the event so buttons don't fire).
-    func handleWindowDirectTouchEvent(_ event: NSEvent) -> Bool {
-        // MUST pass `in: nil` so touches landing on ANY child view (NSHostingView / SwiftUI buttons / wallpaper)
-        // are captured across 100% of the screen, then converted into `self`'s un-translated flipped bounds!
-        let touching = event.touches(matching: .touching, in: nil)
-        if touching.count >= 2 {
-            handleDirectTouchCancel()
-            return false
-        }
-        if activeDirectTouchIdentity == nil, let began = event.touches(matching: .began, in: nil).first {
-            handleDirectTouchBegan(identity: began.identity, localY: Double(began.location(in: self).y))
-            return false
-        }
-        guard let id = activeDirectTouchIdentity else { return false }
-        if let moved = event.touches(matching: .moved, in: nil).first(where: { $0.identity.isEqual(id) }) {
-            return handleDirectTouchMoved(localY: Double(moved.location(in: self).y))
-        }
-        if let ended = event.touches(matching: .ended, in: nil).first(where: { $0.identity.isEqual(id) }) {
-            return handleDirectTouchEnded(localY: Double(ended.location(in: self).y))
-        }
-        if event.touches(matching: .cancelled, in: nil).contains(where: { $0.identity.isEqual(id) }) {
-            let was = swipeEngaged
-            handleDirectTouchCancel()
-            return was
-        }
-        return swipeEngaged
-    }
-
-    fileprivate func handleDirectTouchBegan(identity: any NSObjectProtocol & NSCopying, localY: Double) {
-        lastDirectTouchTs = CACurrentMediaTime()
-        onTouchPing?()
-        activeDirectTouchIdentity = identity
-        dragStartY = localY
-        lastRawDy = 0
-        swipeEngaged = false
-        if canStartSwipeDrag?() == true {
-            trackingSwipe = true
-            trackingPinReveal = false
-        } else if canSwipeUpToPin?() == true {
-            trackingSwipe = false
-            trackingPinReveal = true
-        } else {
-            trackingSwipe = false
-            trackingPinReveal = false
-        }
-    }
-
-    fileprivate func handleDirectTouchMoved(localY: Double) -> Bool {
-        lastDirectTouchTs = CACurrentMediaTime()
-        let dy = localY - dragStartY // isFlipped == true: upward finger motion gives negative dy!
-        lastRawDy = dy
-        if trackingSwipe {
-            let t = lastDirectTouchTs
-            if !swipeEngaged && dy < -6.0 {
-                swipeEngaged = true
-                onSwipeDragBegan?(t)
-            }
-            if swipeEngaged {
-                onSwipeDragMoved?(dy, t)
-                return true
-            }
-        } else if trackingPinReveal && !swipeEngaged && dy < -52.0 {
-            swipeEngaged = true
-            trackingPinReveal = false
+    /// 120Hz hardware touch entry fed directly from OPDTouchBridge.onCurtainTouchFrame
+    /// (IOKit HID 0x27c6:0x9966, rotation-corrected upright [0,1] coords). Bypasses AppKit
+    /// NSHostingView direct-touch routing so 1-finger upward swipe works across 100% of the screen.
+    func handleHardwareTouchFrame(contacts: [OPDCurtainTouchSample], cancelled: Bool) {
+        let now = CACurrentMediaTime()
+        let action = touchTracker.processFrame(
+            contacts: contacts,
+            cancelled: cancelled,
+            screenWidth: Double(bounds.width),
+            screenHeight: Double(bounds.height),
+            timeSec: now,
+            canSwipeUnlock: canStartSwipeDrag?() == true,
+            canSwipeUpToPin: canSwipeUpToPin?() == true
+        )
+        switch action {
+        case .none:
+            break
+        case .ping:
+            onTouchPing?()
+        case .dragBegan(let dy, let t):
+            onSwipeDragBegan?(t, "hid")
+            onSwipeDragMoved?(dy, t)
+        case .dragMoved(let dy, let t):
+            onSwipeDragMoved?(dy, t)
+        case .dragEnded(let dy, let t, let cancelled):
+            onSwipeDragEnded?(dy, t, "hid", cancelled)
+        case .bottomBezelSwipeUpCommit(let dy, let t):
+            onBottomBezelSwipeCommit?(dy, t)
+        case .revealPinDrawer:
             onSwipeUpToPin?()
+        }
+    }
+
+    func shouldSwallowAppKitPointerEvent(_ event: NSEvent) -> Bool {
+        let now = CACurrentMediaTime()
+        if touchTracker.shouldSuppressAppKitClick(at: now) {
             return true
         }
         return false
-    }
-
-    fileprivate func handleDirectTouchEnded(localY: Double?) -> Bool {
-        lastDirectTouchTs = CACurrentMediaTime()
-        if let localY {
-            lastRawDy = localY - dragStartY
-        }
-        let wasSwipe = trackingSwipe && swipeEngaged
-        let finalDy = lastRawDy
-        activeDirectTouchIdentity = nil
-        trackingSwipe = false
-        trackingPinReveal = false
-        swipeEngaged = false
-        if wasSwipe {
-            onSwipeDragEnded?(finalDy, lastDirectTouchTs)
-            return true
-        }
-        return false
-    }
-
-    fileprivate func handleDirectTouchCancel() {
-        let wasSwipe = trackingSwipe && swipeEngaged
-        let finalDy = lastRawDy
-        activeDirectTouchIdentity = nil
-        trackingSwipe = false
-        trackingPinReveal = false
-        swipeEngaged = false
-        if wasSwipe {
-            onSwipeDragEnded?(min(0.0, finalDy * 0.2), CACurrentMediaTime())
-        }
     }
 
     func installWindowDragMonitor(for win: NSWindow) {
         removeWindowDragMonitor()
-        // Fallback monitor for trackpad / mouse / HID cursor drags (ignored within 0.35s of real direct touch)
+        // Mouse / trackpad / USB-HID cursor drag path (ignored ONLY while hardware touch is active/engaged)
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self, weak win] event in
             guard let self, let win, event.window === win else { return event }
             let now = CACurrentMediaTime()
-            if now - self.lastDirectTouchTs < 0.35 {
-                // Suppress synthesized mouse clicks if direct-touch swipe was engaged
-                return self.swipeEngaged ? nil : event
+            if self.touchTracker.isFingerDown || self.touchTracker.shouldSuppressAppKitClick(at: now) {
+                return self.touchTracker.shouldSuppressAppKitClick(at: now) ? nil : event
             }
             // Convert AppKit bottom-left window Y to flipped top-down Y (upward motion -> negative dy)
             let winH = Double(win.frame.height)
@@ -235,48 +244,48 @@ final class OPDCurtainInteractiveCanvas: NSView {
             switch event.type {
             case .leftMouseDown:
                 self.onTouchPing?()
-                self.dragStartY = flippedY
-                self.lastRawDy = 0
-                self.swipeEngaged = false
+                self.mouseDragStartY = flippedY
+                self.mouseLastRawDy = 0
+                self.mouseSwipeEngaged = false
                 if self.canStartSwipeDrag?() == true {
-                    self.trackingSwipe = true
-                    self.trackingPinReveal = false
+                    self.mouseTrackingSwipe = true
+                    self.mouseTrackingPinReveal = false
                 } else if self.canSwipeUpToPin?() == true {
-                    self.trackingSwipe = false
-                    self.trackingPinReveal = true
+                    self.mouseTrackingSwipe = false
+                    self.mouseTrackingPinReveal = true
                 } else {
-                    self.trackingSwipe = false
-                    self.trackingPinReveal = false
+                    self.mouseTrackingSwipe = false
+                    self.mouseTrackingPinReveal = false
                 }
                 return event
 
             case .leftMouseDragged:
-                let dy = flippedY - self.dragStartY
-                self.lastRawDy = dy
-                if self.trackingSwipe {
-                    if !self.swipeEngaged && dy < -6.0 {
-                        self.swipeEngaged = true
-                        self.onSwipeDragBegan?(now)
+                let dy = flippedY - self.mouseDragStartY
+                self.mouseLastRawDy = dy
+                if self.mouseTrackingSwipe {
+                    if !self.mouseSwipeEngaged && dy < -8.0 {
+                        self.mouseSwipeEngaged = true
+                        self.onSwipeDragBegan?(now, "mouse")
                     }
-                    if self.swipeEngaged {
+                    if self.mouseSwipeEngaged {
                         self.onSwipeDragMoved?(dy, now)
                         return nil
                     }
-                } else if self.trackingPinReveal && !self.swipeEngaged && dy < -52.0 {
-                    self.swipeEngaged = true
-                    self.trackingPinReveal = false
+                } else if self.mouseTrackingPinReveal && !self.mouseSwipeEngaged && dy < -48.0 {
+                    self.mouseSwipeEngaged = true
+                    self.mouseTrackingPinReveal = false
                     self.onSwipeUpToPin?()
                     return nil
                 }
                 return event
 
             case .leftMouseUp:
-                let wasSwipe = self.trackingSwipe && self.swipeEngaged
-                self.trackingSwipe = false
-                self.trackingPinReveal = false
-                self.swipeEngaged = false
+                let wasSwipe = self.mouseTrackingSwipe && self.mouseSwipeEngaged
+                self.mouseTrackingSwipe = false
+                self.mouseTrackingPinReveal = false
+                self.mouseSwipeEngaged = false
                 if wasSwipe {
-                    self.onSwipeDragEnded?(self.lastRawDy, now)
+                    self.onSwipeDragEnded?(self.mouseLastRawDy, now, "mouse", false)
                     return nil
                 }
                 return event
@@ -288,10 +297,10 @@ final class OPDCurtainInteractiveCanvas: NSView {
     }
 
     func cancelActiveTracking() {
-        activeDirectTouchIdentity = nil
-        trackingSwipe = false
-        trackingPinReveal = false
-        swipeEngaged = false
+        touchTracker.reset()
+        mouseTrackingSwipe = false
+        mouseTrackingPinReveal = false
+        mouseSwipeEngaged = false
     }
 
     func removeWindowDragMonitor() {
@@ -361,7 +370,7 @@ final class OPDCurtainInteractiveCanvas: NSView {
         hostingView = hv
     }
 
-    private var sourceWallpaperCG: CGImage?
+    private(set) var sourceWallpaperCG: CGImage?
 
     func setWallpaperImage(_ img: NSImage?) {
         if let img {
@@ -370,6 +379,21 @@ final class OPDCurtainInteractiveCanvas: NSView {
         } else {
             sourceWallpaperCG = nil
         }
+        applyCroppedWallpaper()
+    }
+
+    /// Explicitly synchronize every subview and sublayer to `bounds` so orientation flips
+    /// (840x1260 <-> 1260x840) NEVER leave stale un-resized wallpaper or SwiftUI frames.
+    func syncSubtreeFrames() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let b = bounds
+        desktopRevealDimLayer.frame = b
+        blackCoverLayer.frame = b
+        curtainSlideContainer.frame = b
+        wallpaperHostView.frame = curtainSlideContainer.bounds
+        hostingView?.frame = curtainSlideContainer.bounds
+        CATransaction.commit()
         applyCroppedWallpaper()
     }
 
@@ -394,9 +418,9 @@ final class OPDCurtainInteractiveCanvas: NSView {
                 let ch = srcW / targetAspect
                 cropRect = CGRect(x: 0, y: (srcH - ch) * 0.5, width: srcW, height: ch)
             }
-            wallpaperLayer.contentsGravity = .resize
+            wallpaperLayer.contentsGravity = .resizeAspectFill
             wallpaperLayer.contents = cg.cropping(to: cropRect.integral) ?? cg
-            wallpaperHostView.layer?.backgroundColor = NSColor.black.cgColor
+            wallpaperHostView.layer?.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.15, alpha: 1.0).cgColor
         } else {
             wallpaperLayer.contents = nil
             wallpaperHostView.layer?.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.15, alpha: 1.0).cgColor
@@ -406,12 +430,7 @@ final class OPDCurtainInteractiveCanvas: NSView {
 
     override func layout() {
         super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        desktopRevealDimLayer.frame = bounds
-        blackCoverLayer.frame = bounds
-        CATransaction.commit()
-        applyCroppedWallpaper()
+        syncSubtreeFrames()
     }
 
     /// CoreAnimation direct-drive update (called ONLY from 120Hz CADisplayLink or discrete state transitions).
@@ -578,7 +597,7 @@ struct OPDCurtainCoverSheetView: View {
                     }
                 }
             }
-            .padding(.bottom, 16)
+            .padding(.bottom, 28)
         }
     }
 
@@ -912,9 +931,13 @@ final class OPDCurtainLockController: NSObject {
     private var velocityTracker = OPDCurtainVelocityTracker(windowSec: 0.055)
 
     private var window: OPDCurtainWindow?
-    private var rotationBackdropWindow: NSWindow?
+    private var rotationBackdropWindow: OPDUncroppedBackdropWindow?
+    private var rotationBackdropView: OPDCurtainBackdropView?
     private var externalShieldWindows: [NSWindow] = []
     private var canvas: OPDCurtainInteractiveCanvas?
+    private weak var touchBridge: OPDTouchBridge?
+    private var rotationTransitionGen: UInt64 = 0
+    private var rotationTransitionActive: Bool = false
     private var displayLink: CADisplayLink?
     private var clockTimer: Timer?
     private var faceExpireWork: DispatchWorkItem?
@@ -924,32 +947,238 @@ final class OPDCurtainLockController: NSObject {
     private var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
     private var savedPresentationOptions: NSApplication.PresentationOptions = []
+    private var inputEscapeShieldInstalled: Bool = false
+    private var savedDockAutoHide: Bool? = nil
+    private var dockRestoreWork: DispatchWorkItem? = nil
 
     // 120Hz direct-drive animation state (never touches SwiftUI @State per frame!)
     private var currentY: Double = 0.0
     private var dragStartOffsetY: Double = 0.0
     private var pendingDragY: Double = 0.0
     private var springVelocity: Double = 0.0
+    private var flyOutStiffness: Double = 380.0
+    private var flyOutDamping: Double = 39.0
     private var lastDisplayLinkTs: Double = 0.0
     private var dragFrameIntervalsMs: [Double] = []
     private var releaseStartMonoMs: UInt64 = 0
     private var wakeStartMonoMs: UInt64 = 0
 
-    // Face scan & root curtain_unlock synchronization state
-    private enum UnlockCommitState { case none, pending, succeeded, failed }
+    // Face scan & root curtain_unlock synchronization state (testable core coordinators)
     private var lockGeneration: UInt64 = 0
-    private var faceScanGen: UInt64 = 0
-    private var faceScanInProgress: Bool = false
-    private var pendingWakeRetry: Bool = false
+    private var faceScanCoord = OPDCurtainFaceScanCoordinator()
+    private var unlockCommitCoord = OPDCurtainUnlockCommitCoordinator()
     private var pendingFaceToken: UInt64 = 0
-    private var unlockCommitState: UnlockCommitState = .none
-    private var waitingForUnlockCommit: Bool = false
     private var faceAssetsReady: Bool = false
     private var faceEnabled: Bool = false
     private var faceEnrolled: Bool = false
     private var faceRamArmed: Bool = false
 
     var isLocked: Bool { powerState.phase != .hidden }
+
+    /// Called once at OPDTouchControl launch so Curtain Lock can subscribe directly to
+    /// 120Hz hardware GT9966 touch frames (0x27c6:0x9966) while locked (0% overhead on desktop).
+    func attachTouchBridge(_ bridge: OPDTouchBridge) {
+        self.touchBridge = bridge
+        if isLocked {
+            installHardwareTouchObserver()
+            _ = bridge.setCurtainLockActive(true)
+        } else {
+            _ = bridge.setCurtainLockActive(false)
+        }
+    }
+
+    private func installHardwareTouchObserver() {
+        touchBridge?.onCurtainTouchFrame = { [weak self] contactsPtr, count, cancelled in
+            guard let self, self.isLocked, !self.powerState.screenOff, let cv = self.canvas else { return }
+            var list: [OPDCurtainTouchSample] = []
+            if count > 0 {
+                list.reserveCapacity(Int(count))
+                let buf = UnsafeBufferPointer(start: contactsPtr, count: Int(count))
+                for c in buf {
+                    list.append(OPDCurtainTouchSample(contactID: c.contactID, normX: c.x, normY: c.y))
+                }
+            }
+            cv.handleHardwareTouchFrame(contacts: list, cancelled: cancelled)
+        }
+    }
+
+    private func removeHardwareTouchObserver() {
+        touchBridge?.onCurtainTouchFrame = nil
+    }
+
+    /// Seamless iPadOS-style locked rotation transition invoked from OPDTouchBridge.onRotationWillChange.
+    /// Keeps an oversized 2M x 2M full-bleed wallpaper cover on top across SLSSetDisplayRotation +
+    /// preserveHiDPIScale so neither desktop pixels nor uncovered black strips ever appear.
+    func performLockedRotation(commit: @escaping () -> Void) {
+        guard isLocked, let win = window else {
+            commit()
+            return
+        }
+        // Screen off or mid-swipe: commit immediately without animating any cover window.
+        if powerState.screenOff ||
+           powerState.phase == .dragging ||
+           powerState.phase == .animatingOut ||
+           powerState.phase == .animatingBack {
+            commit()
+            fitRotationBackdropWindow()
+            fitWindowToBuiltinScreen(win)
+            return
+        }
+
+        rotationTransitionGen &+= 1
+        let gen = rotationTransitionGen
+        rotationTransitionActive = true
+
+        fitRotationBackdropWindow()
+        guard let bg = rotationBackdropWindow else {
+            rotationTransitionActive = false
+            commit()
+            fitWindowToBuiltinScreen(win)
+            return
+        }
+
+        let topLvl = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 11)
+        let baseLvl = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 9)
+        rotationBackdropView?.setStaticBlack(false)
+        bg.level = topLvl
+        bg.alphaValue = 0.0
+        bg.orderFrontRegardless()
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.055
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            bg.animator().alphaValue = 1.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { commit(); return }
+                commit()
+                guard self.isLocked, let w = self.window else {
+                    bg.level = baseLvl
+                    bg.alphaValue = 1.0
+                    bg.orderOut(nil)
+                    return
+                }
+                // Superseded by a newer rotation while fading in: leave cover window ownership to the newer gen!
+                guard self.rotationTransitionGen == gen else { return }
+                self.fitRotationBackdropWindow()
+                self.fitWindowToBuiltinScreen(w)
+                w.layoutIfNeeded()
+                w.displayIfNeeded()
+
+                // Allow WindowServer + preserveHiDPIScale + SwiftUI orientation layout to settle (~55ms)
+                // while 100% of the screen is seamlessly filled with the wallpaper cover.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.055) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isLocked, self.rotationTransitionGen == gen, let w2 = self.window else { return }
+                        self.fitRotationBackdropWindow()
+                        self.fitWindowToBuiltinScreen(w2)
+                        w2.layoutIfNeeded()
+                        w2.displayIfNeeded()
+
+                        NSAnimationContext.runAnimationGroup({ ctx in
+                            ctx.duration = 0.115
+                            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                            bg.animator().alphaValue = 0.0
+                        }, completionHandler: { [weak self] in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.rotationTransitionGen == gen else { return }
+                                self.rotationTransitionActive = false
+                                bg.level = baseLvl
+                                bg.alphaValue = 1.0
+                                if self.isLocked, let w3 = self.window,
+                                   self.powerState.phase != .dragging,
+                                   self.powerState.phase != .animatingOut,
+                                   self.powerState.phase != .animatingBack {
+                                    bg.order(.below, relativeTo: w3.windowNumber)
+                                } else {
+                                    bg.orderOut(nil)
+                                }
+                            }
+                        })
+                    }
+                }
+            }
+        })
+    }
+
+    private func cancelRotationTransitionAndResetBackdrop(orderOut: Bool) {
+        rotationTransitionGen &+= 1
+        rotationTransitionActive = false
+        guard let bg = rotationBackdropWindow else { return }
+        bg.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 9)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.0
+            bg.animator().alphaValue = 1.0
+        }
+        bg.alphaValue = 1.0
+        if orderOut {
+            bg.orderOut(nil)
+        }
+    }
+
+    /// Fallback when a user begins swiping up from the very bottom 1-2mm bezel (inside kernel
+    /// bottomEdgePx=48px Home Bar band) and the kernel intercepts it as Mission Control (F3/Ctrl+Up)
+    /// or Dock Toggle (Cmd+Opt+D). Only triggers when face is ALREADY verified AND a bottom-bezel
+    /// upward touch just occurred.
+    private func handleBottomBezelUnlockKeyIfEligible() {
+        guard isLocked,
+              (powerState.phase == .faceVerified || powerState.phase == .dragging || powerState.phase == .animatingBack),
+              pendingFaceToken != 0 else { return }
+        guard let cv = canvas, cv.touchTracker.hasRecentBottomEdgeCutoff(at: CACurrentMediaTime()) else { return }
+        logMetric("swipe_bottom_bezel_hotkey_unlock")
+        triggerSpringFlyOffToDesktop(faceToken: pendingFaceToken)
+    }
+
+    /// Seamless 120Hz unlock when running on an older kernel without kKbdOpSetCurtainLock and
+    /// a 1-finger upward swipe starting in the bottom 6.5% bezel is cut off by bottomEdgePx=48px.
+    /// Uses a smooth ~330ms upward glide curve instead of an abrupt snap.
+    private func handleBottomBezelSwipeCommit(dy: Double, at timeSec: Double) {
+        guard isLocked,
+              (powerState.phase == .faceVerified || powerState.phase == .dragging || powerState.phase == .animatingBack),
+              pendingFaceToken != 0 else { return }
+        let h = Double(max(window?.frame.height ?? 900.0, 320.0))
+        currentY = min(currentY, OPDCurtainPhysics.rubberBandY(dy, screenHeight: h))
+        logMetric(String(format: "swipe_bottom_bezel_commit dy=%.1f t=%.3f", currentY, timeSec))
+        triggerSpringFlyOffToDesktop(faceToken: pendingFaceToken, gentleGlide: true)
+    }
+
+    // Dynamic HIServices SPI bridge for zero-flicker Dock autohide snapshot & restore.
+    private static let coreDockGetAutoHideFn: (@convention(c) () -> DarwinBoolean)? = {
+        guard let h = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+              let sym = dlsym(h, "CoreDockGetAutoHideEnabled") else { return nil }
+        return unsafeBitCast(sym, to: (@convention(c) () -> DarwinBoolean).self)
+    }()
+
+    private static let coreDockSetAutoHideFn: (@convention(c) (DarwinBoolean) -> Void)? = {
+        guard let h = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+              let sym = dlsym(h, "CoreDockSetAutoHideEnabled") else { return nil }
+        return unsafeBitCast(sym, to: (@convention(c) (DarwinBoolean) -> Void).self)
+    }()
+
+    private static func readDockAutoHideEnabled() -> Bool? {
+        if let fn = coreDockGetAutoHideFn {
+            return fn().boolValue
+        }
+        CFPreferencesAppSynchronize("com.apple.dock" as CFString)
+        if let v = CFPreferencesCopyAppValue("autohide" as CFString, "com.apple.dock" as CFString) as? Bool {
+            return v
+        }
+        return nil
+    }
+
+    private static func setDockAutoHideEnabled(_ enabled: Bool) {
+        if let fn = coreDockSetAutoHideFn {
+            fn(DarwinBoolean(enabled))
+        }
+    }
+
+    private func restoreDockAutoHideIfMutated(saved: Bool?, tag: String) {
+        let now = Self.readDockAutoHideEnabled()
+        if let target = OPDCurtainDockGuardPolicy.targetAutoHideToRestore(wasAutoHide: saved, nowAutoHide: now) {
+            Self.setDockAutoHideEnabled(target)
+            logMetric("dock_autohide_restored tag=\(tag) target=\(target ? 1 : 0)")
+        }
+    }
 
     /// Called once at OPDTouchControl launch to subscribe to opd-unlockd's zero-polling screen_wait bridge.
     func startObservingHardwareScreenState() {
@@ -989,22 +1218,24 @@ final class OPDCurtainLockController: NSObject {
         if isLocked { return true }
         startObservingHardwareScreenState()
 
-        // Fetch fresh status + activate root curtain_lock & PROC_EXIT watchdog atomically.
-        guard let lockResp = OPDUnlockDaemonClient.send(["cmd": "curtain_lock"]),
+        // Single atomic RPC: activate root curtain_lock + PROC_EXIT watchdog + fetch fresh status snapshot
+        // (1s timeout prevents blocking @MainActor if opd-unlockd is busy; falls back to Path 2B promptly).
+        guard let lockResp = OPDUnlockDaemonClient.send(["cmd": "curtain_lock"], timeoutSec: 1),
               (lockResp["ok"] as? Bool) == true else {
             return false
         }
-        let statusResp = OPDUnlockDaemonClient.send(["cmd": "status"])
-        applyStatusSnapshot(statusResp)
+        if lockResp["username"] != nil {
+            applyStatusSnapshot(lockResp)
+        } else {
+            let statusResp = OPDUnlockDaemonClient.send(["cmd": "status"], timeoutSec: 1)
+            applyStatusSnapshot(statusResp)
+        }
 
         lockGeneration &+= 1
         let myLockGen = lockGeneration
-        faceScanGen &+= 1
+        faceScanCoord.resetForNewLock()
+        unlockCommitCoord.reset()
         pendingFaceToken = 0
-        faceScanInProgress = false
-        pendingWakeRetry = false
-        unlockCommitState = .none
-        waitingForUnlockCommit = false
         currentY = 0
         dragStartOffsetY = 0
         pendingDragY = 0
@@ -1038,8 +1269,17 @@ final class OPDCurtainLockController: NSObject {
         loadCurrentWallpaperImageAsync(forLockGen: myLockGen)
         cv.applyGpuTransform(translationY: 0, revealDesktop: false)
 
-        // Iron Rule #6: Activate input escape shield BEFORE showing curtain
+        // Snapshot Dock auto-hide BEFORE showing curtain so any kernel bottom-bezel Cmd+Opt+D
+        // emitted during lock/swipe can never leave the user's Dock hidden after unlock.
+        dockRestoreWork?.cancel()
+        dockRestoreWork = nil
+        savedDockAutoHide = Self.readDockAutoHideEnabled()
+
+        // Iron Rule #6: Activate input escape shield + 120Hz hardware touch stream + pause kernel
+        // direct-touch edge system gestures BEFORE showing curtain (enables full 1:1 bottom-edge swipe!).
         cv.installWindowDragMonitor(for: win)
+        installHardwareTouchObserver()
+        _ = touchBridge?.setCurtainLockActive(true)
         installInputEscapeShield()
         installScreenParamObserver()
 
@@ -1077,11 +1317,9 @@ final class OPDCurtainLockController: NSObject {
     func forceTeardownOnExternalHardLock() {
         guard isLocked else { return }
         lockGeneration &+= 1
-        faceScanGen &+= 1
+        faceScanCoord.invalidateActiveScan()
+        unlockCommitCoord.reset()
         pendingFaceToken = 0
-        pendingWakeRetry = false
-        unlockCommitState = .none
-        waitingForUnlockCommit = false
         graceWork?.cancel()
         faceExpireWork?.cancel()
         let out = powerState.onUnlockedAndDismissed()
@@ -1093,15 +1331,19 @@ final class OPDCurtainLockController: NSObject {
     private func handleHardwareScreenEdge(hwEpoch: UInt64, screenOff: Bool) {
         guard isLocked else { return }
         if screenOff {
+            // If root opd-unlockd ALREADY confirmed unlock before screenOff arrived, finish dismissing
+            // immediately instead of reverting to a zombie locked curtain while root is unlocked!
+            if unlockCommitCoord.onScreenOff() == .finalizeDismissImmediately {
+                logMetric("screen_off_after_root_unlock_dismiss epoch=\(hwEpoch)")
+                completeUnlockDismissAlreadyClearedInDaemon()
+                return
+            }
             // Iron Rule #2: Immediate "Three Zeros"
             graceWork?.cancel()
             faceExpireWork?.cancel()
             canvas?.cancelActiveTracking()
-            faceScanGen &+= 1
+            faceScanCoord.invalidateActiveScan()
             pendingFaceToken = 0
-            pendingWakeRetry = false
-            unlockCommitState = .none
-            waitingForUnlockCommit = false
             currentY = 0
             dragStartOffsetY = 0
             pendingDragY = 0
@@ -1136,11 +1378,17 @@ final class OPDCurtainLockController: NSObject {
                 win.isOpaque = out.windowOpaque
             }
             win.backgroundColor = out.staticBlackCover ? .black : (out.windowOpaque ? .black : .clear)
-            // Keep oversized rotation backdrop mounted beneath Curtain whenever resting opaque (0 desktop flash
-            // during 90/180/270-deg rotation!), and hide it the instant drag reveals the live desktop underneath.
+            rotationBackdropView?.setStaticBlack(out.staticBlackCover)
+            // Keep oversized wallpaper rotation backdrop mounted beneath Curtain whenever resting opaque,
+            // and hide it the instant drag reveals the live desktop underneath (cancelling any mid-rotation cover).
             if out.shouldOrderOut || out.liveBlurVisible {
-                rotationBackdropWindow?.orderOut(nil)
-            } else if let bg = rotationBackdropWindow {
+                cancelRotationTransitionAndResetBackdrop(orderOut: true)
+            } else if out.staticBlackCover {
+                cancelRotationTransitionAndResetBackdrop(orderOut: false)
+                rotationBackdropWindow?.order(.below, relativeTo: win.windowNumber)
+            } else if !rotationTransitionActive, let bg = rotationBackdropWindow {
+                bg.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 9)
+                bg.alphaValue = 1.0
                 bg.order(.below, relativeTo: win.windowNumber)
             }
         }
@@ -1213,8 +1461,8 @@ final class OPDCurtainLockController: NSObject {
                 position: currentY,
                 velocity: springVelocity,
                 target: targetY,
-                stiffness: 380.0,
-                damping: 39.0,
+                stiffness: flyOutStiffness,
+                damping: flyOutDamping,
                 dt: dt,
                 posEpsilon: 12.0,
                 velEpsilon: 60.0
@@ -1225,13 +1473,13 @@ final class OPDCurtainLockController: NSObject {
 
             if settled || currentY <= -h * 0.96 {
                 // Only finalize desktop reveal once root opd-unlockd has confirmed curtain_unlock!
-                if unlockCommitState == .succeeded {
+                switch unlockCommitCoord.onFlyOffReachedTop() {
+                case .finalizeDismissImmediately:
                     finalizeCommittedFaceDismiss()
-                } else if unlockCommitState == .failed {
+                case .bounceBack:
                     bounceBackAfterUnlockCommitFailure()
-                } else {
+                case .waitForRpc, .none:
                     // RPC still in flight (rare; usually <2ms vs 220ms spring): pause displayLink and wait for RPC reply.
-                    waitingForUnlockCommit = true
                     detachDisplayLink()
                 }
             }
@@ -1247,10 +1495,12 @@ final class OPDCurtainLockController: NSObject {
                 posEpsilon: 0.8,
                 velEpsilon: 15.0
             )
-            currentY = nx
-            springVelocity = nv
-            canvas?.applyGpuTransform(translationY: currentY, revealDesktop: !settled)
-            if settled {
+            // Never overshoot past y=0 downward while bouncing back (prevents exposing top strip of desktop!)
+            currentY = min(0.0, nx)
+            springVelocity = (nx > 0.0) ? 0.0 : nv
+            let isSettled = settled || (nx >= 0.0 && abs(nv) <= 15.0)
+            canvas?.applyGpuTransform(translationY: currentY, revealDesktop: !isSettled)
+            if isSettled {
                 currentY = 0
                 springVelocity = 0
                 var out = powerState.onSpringBackCompleted()
@@ -1269,7 +1519,7 @@ final class OPDCurtainLockController: NSObject {
 
     // MARK: - Swipe Drag Lifecycle
 
-    private func handleSwipeDragBegan(at timeSec: Double) {
+    private func handleSwipeDragBegan(at timeSec: Double, source: String) {
         // Preserve currentY if re-grabbing mid-bounce (.animatingBack) so curtain never teleports!
         dragStartOffsetY = currentY
         pendingDragY = currentY
@@ -1279,6 +1529,7 @@ final class OPDCurtainLockController: NSObject {
         let out = powerState.onSwipeDragBegan()
         // Intentionally do NOT mutate @Published ui.phase during 120Hz drag/spring (0 SwiftUI layout passes!)
         applyPowerOutput(out)
+        logMetric(String(format: "swipe_drag_began src=%@ y0=%.1f", source, currentY))
     }
 
     private func handleSwipeDragMoved(rawDy: Double, at timeSec: Double) {
@@ -1287,18 +1538,34 @@ final class OPDCurtainLockController: NSObject {
         velocityTracker.addSample(timeSec: timeSec, y: totalY)
     }
 
-    private func handleSwipeDragEnded(rawDy: Double, at timeSec: Double) {
+    private func handleSwipeDragEnded(rawDy: Double, at timeSec: Double, source: String, cancelled: Bool) {
         let h = Double(max(window?.frame.height ?? 900.0, 320.0))
         let totalY = dragStartOffsetY + rawDy
         pendingDragY = totalY
-        // Update currentY immediately so sub-frame (<8.3ms) fast flicks use true drag distance!
-        currentY = OPDCurtainPhysics.rubberBandY(totalY, screenHeight: h)
-        velocityTracker.addSample(timeSec: timeSec, y: totalY)
-        let vy = velocityTracker.velocityPtPerSec()
-        let commit = OPDCurtainPhysics.shouldCommitDismiss(translationY: currentY, velocityY: vy, screenHeight: h)
-        springVelocity = commit ? min(vy, -950.0) : vy
+        let clampedY = OPDCurtainPhysics.rubberBandY(totalY, screenHeight: h)
+        let vy: Double
+        let commit: Bool
+        if cancelled {
+            // Preserve live currentY with zero synthetic velocity spike and NEVER commit a cancelled drag!
+            currentY = min(0.0, currentY)
+            vy = 0.0
+            commit = false
+            springVelocity = 0.0
+        } else {
+            // Update currentY immediately so sub-frame (<8.3ms) fast flicks use true drag distance!
+            currentY = clampedY
+            velocityTracker.addSample(timeSec: timeSec, y: totalY)
+            vy = velocityTracker.velocityPtPerSec()
+            commit = (pendingFaceToken != 0) &&
+                OPDCurtainPhysics.shouldCommitDismiss(translationY: currentY, velocityY: vy, screenHeight: h)
+            flyOutStiffness = 380.0
+            flyOutDamping = 39.0
+            springVelocity = commit ? min(vy, -950.0) : min(max(vy, -1200.0), 600.0)
+        }
         releaseStartMonoMs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000
         let out = powerState.onSwipeReleased(commitDismiss: commit)
+        logMetric(String(format: "swipe_drag_end src=%@ dy=%.1f vy=%.1f h=%.0f cancel=%d commit=%d",
+                         source, currentY, vy, h, cancelled ? 1 : 0, commit ? 1 : 0))
         if commit {
             beginFaceUnlockCommitRpc(token: pendingFaceToken)
         }
@@ -1316,16 +1583,28 @@ final class OPDCurtainLockController: NSObject {
         applyPowerOutput(out)
     }
 
-    /// Programmatic smooth 120Hz fly-off (for external keyboard Enter/Space when verified).
-    private func triggerSpringFlyOffToDesktop(faceToken: UInt64) {
-        guard powerState.phase == .faceVerified else {
+    /// Programmatic smooth 120Hz fly-off (for external keyboard Enter/Space or old-kernel bottom-bezel fallback).
+    private func triggerSpringFlyOffToDesktop(faceToken: UInt64, gentleGlide: Bool = false) {
+        let phase = powerState.phase
+        guard (phase == .faceVerified || phase == .dragging || phase == .animatingBack),
+              faceToken != 0 else {
             return
         }
         pendingFaceToken = faceToken
         dragFrameIntervalsMs.removeAll(keepingCapacity: true)
         releaseStartMonoMs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000
-        springVelocity = -1850.0
-        _ = powerState.onSwipeDragBegan()
+        if gentleGlide {
+            flyOutStiffness = 185.0
+            flyOutDamping = 27.5
+            springVelocity = -820.0
+        } else {
+            flyOutStiffness = 380.0
+            flyOutDamping = 39.0
+            springVelocity = -1850.0
+        }
+        if phase != .dragging {
+            _ = powerState.onSwipeDragBegan()
+        }
         let out = powerState.onSwipeReleased(commitDismiss: true)
         beginFaceUnlockCommitRpc(token: faceToken)
         applyPowerOutput(out)
@@ -1336,12 +1615,18 @@ final class OPDCurtainLockController: NSObject {
     /// cleanly if the daemon ever rejects the token (zero root/UI desync!).
     private func beginFaceUnlockCommitRpc(token: UInt64) {
         guard token != 0 else {
-            unlockCommitState = .failed
+            let action = unlockCommitCoord.onRpcReply(
+                ok: false,
+                isScreenOff: powerState.screenOff,
+                isAnimatingOut: powerState.phase == .animatingOut
+            )
+            if action == .bounceBack {
+                bounceBackAfterUnlockCommitFailure()
+            }
             return
         }
         let myLockGen = lockGeneration
-        unlockCommitState = .pending
-        waitingForUnlockCommit = false
+        unlockCommitCoord.beginRpc()
         pendingFaceToken = 0
         faceExpireWork?.cancel()
 
@@ -1349,18 +1634,20 @@ final class OPDCurtainLockController: NSObject {
             let resp = OPDUnlockDaemonClient.send(["cmd": "curtain_unlock", "faceToken": token], timeoutSec: 3)
             let ok = (resp?["ok"] as? Bool) == true
             Task { @MainActor [weak self] in
-                guard let self, self.lockGeneration == myLockGen else { return }
-                if ok {
-                    self.unlockCommitState = .succeeded
-                    if self.waitingForUnlockCommit {
-                        self.waitingForUnlockCommit = false
-                        self.finalizeCommittedFaceDismiss()
-                    }
-                } else {
-                    self.unlockCommitState = .failed
-                    self.waitingForUnlockCommit = false
+                guard let self, self.lockGeneration == myLockGen, self.isLocked else { return }
+                let action = self.unlockCommitCoord.onRpcReply(
+                    ok: ok,
+                    isScreenOff: self.powerState.screenOff,
+                    isAnimatingOut: self.powerState.phase == .animatingOut
+                )
+                switch action {
+                case .finalizeDismissImmediately:
+                    self.finalizeCommittedFaceDismiss()
+                case .bounceBack:
                     self.logMetric("curtain_unlock_rejected_bounce_back")
                     self.bounceBackAfterUnlockCommitFailure()
+                case .none, .waitForRpc:
+                    break
                 }
             }
         }
@@ -1387,8 +1674,7 @@ final class OPDCurtainLockController: NSObject {
 
     private func completeUnlockDismissAlreadyClearedInDaemon() {
         pendingFaceToken = 0
-        unlockCommitState = .none
-        waitingForUnlockCommit = false
+        unlockCommitCoord.reset()
         faceExpireWork?.cancel()
         graceWork?.cancel()
         let out = powerState.onUnlockedAndDismissed()
@@ -1397,19 +1683,47 @@ final class OPDCurtainLockController: NSObject {
     }
 
     private func finalizeHideCurtain() {
+        let preLockDockAutoHide = savedDockAutoHide
+        let myLockGen = lockGeneration
+        savedDockAutoHide = nil
+        _ = touchBridge?.setCurtainLockActive(false)
+        removeHardwareTouchObserver()
         canvas?.removeWindowDragMonitor()
         detachDisplayLink()
         stopClockTimer()
         removeInputEscapeShield()
         removeScreenParamObserver()
         closeExternalDisplayShields()
-        rotationBackdropWindow?.orderOut(nil)
+        cancelRotationTransitionAndResetBackdrop(orderOut: true)
+        rotationBackdropView?.setWallpaperCG(nil)
         window?.orderOut(nil)
         canvas?.setWallpaperImage(nil)
         ui.enteredPin = ""
         ui.nativePassword = ""
         ui.bannerMessage = ""
         ui.isVerifyingSecret = false
+
+        // Restore Dock auto-hide immediately if a bottom-bezel Cmd+Opt+D flipped it while locked,
+        // and run bounded delayed checks (+350ms and +750ms) for any late kernel HID hotkey packet
+        // if the user lifted their thumb after the 200ms curtain fly-off finished.
+        restoreDockAutoHideIfMutated(saved: preLockDockAutoHide, tag: "unlock")
+        dockRestoreWork?.cancel()
+        if let saved = preLockDockAutoHide {
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isLocked, self.lockGeneration == myLockGen else { return }
+                    self.restoreDockAutoHideIfMutated(saved: saved, tag: "unlock_delayed_350ms")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, !self.isLocked, self.lockGeneration == myLockGen else { return }
+                            self.restoreDockAutoHideIfMutated(saved: saved, tag: "unlock_delayed_750ms")
+                        }
+                    }
+                }
+            }
+            dockRestoreWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
     }
 
     // MARK: - Face Recognition RPC
@@ -1417,15 +1731,9 @@ final class OPDCurtainLockController: NSObject {
     private func startFaceScan(reason: String) {
         guard isLocked, !powerState.screenOff else { return }
         guard faceEnabled && faceEnrolled && faceRamArmed && faceAssetsReady else { return }
-        if faceScanInProgress {
-            // Fast screenOff -> screenWake while previous cancel is still draining: queue 1 retry.
-            if reason == "hw_wake" { pendingWakeRetry = true }
+        guard let ticket = faceScanCoord.beginScan(isHardwareWake: reason == "hw_wake") else {
             return
         }
-        faceScanInProgress = true
-        pendingWakeRetry = false
-        faceScanGen &+= 1
-        let myScanGen = faceScanGen
         let myLockGen = lockGeneration
         let dispRot = currentBuiltinRotationDeg()
         ui.faceStatus = "scanning"
@@ -1440,16 +1748,15 @@ final class OPDCurtainLockController: NSObject {
             ], timeoutSec: 8)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let wasCurrentScan = (self.faceScanGen == myScanGen)
-                if wasCurrentScan {
-                    self.faceScanInProgress = false
-                }
-                if self.pendingWakeRetry && !self.faceScanInProgress && self.isLocked && !self.powerState.screenOff {
-                    self.pendingWakeRetry = false
+                let decision = self.faceScanCoord.completeScan(
+                    ticket,
+                    canRetryNow: self.lockGeneration == myLockGen && self.isLocked && !self.powerState.screenOff
+                )
+                if decision.shouldStartWakeRetry {
                     self.startFaceScan(reason: "hw_wake_retry")
                     return
                 }
-                guard wasCurrentScan, self.lockGeneration == myLockGen, self.isLocked, !self.powerState.screenOff else { return }
+                guard decision.isCurrentValid, self.lockGeneration == myLockGen, self.isLocked, !self.powerState.screenOff else { return }
 
                 let ok = (resp?["ok"] as? Bool) == true
                 let tokNum = (resp?["faceToken"] as? NSNumber)?.uint64Value ?? 0
@@ -1485,7 +1792,18 @@ final class OPDCurtainLockController: NSObject {
                 } else {
                     let err = (resp?["error"] as? String) ?? "timeout"
                     let armed = (resp?["faceRamArmed"] as? Bool) ?? true
-                    if !armed || err == "face_requires_pin_first" || err == "locked_out" {
+                    if err == "system_password_changed" {
+                        self.faceRamArmed = false
+                        self.ui.forceNative = true
+                        self.ui.inputMode = "native"
+                        self.ui.faceStatus = "need_pin"
+                        self.ui.faceMessage = "系统密码已变更，请输入系统密码"
+                        self.ui.bannerMessage = "请使用系统登录密码解锁"
+                        self.ui.showPinDrawer = true
+                        let pOut = self.powerState.onShowPinDrawer()
+                        self.ui.phase = self.powerState.phase
+                        self.applyPowerOutput(pOut)
+                    } else if !armed || err == "face_requires_pin_first" || err == "locked_out" {
                         self.faceRamArmed = false
                         self.ui.faceStatus = "need_pin"
                         self.ui.faceMessage = "需输入密码以重新启用面容"
@@ -1510,7 +1828,7 @@ final class OPDCurtainLockController: NSObject {
     }
 
     private func cancelFaceScanAsync() {
-        guard faceScanInProgress else { return }
+        guard faceScanCoord.isInFlight else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             _ = OPDUnlockDaemonClient.send(["cmd": "cancel_face"])
         }
@@ -1532,11 +1850,12 @@ final class OPDCurtainLockController: NSObject {
         }
         if ui.enteredPin.count >= max(4, ui.pinLength) {
             let pin = ui.enteredPin
+            let myLockGen = lockGeneration
             ui.isVerifyingSecret = true
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let resp = OPDUnlockDaemonClient.send(["cmd": "verify_pin", "secret": pin])
                 Task { @MainActor [weak self] in
-                    self?.handleSecretVerifyResult(resp, clearPin: true)
+                    self?.handleSecretVerifyResult(resp, clearPin: true, lockGen: myLockGen)
                 }
             }
         }
@@ -1550,11 +1869,12 @@ final class OPDCurtainLockController: NSObject {
             return
         }
         let pat = nodes.map(String.init).joined(separator: "-")
+        let myLockGen = lockGeneration
         ui.isVerifyingSecret = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let resp = OPDUnlockDaemonClient.send(["cmd": "verify_pattern", "secret": pat])
             Task { @MainActor [weak self] in
-                self?.handleSecretVerifyResult(resp, clearPin: false)
+                self?.handleSecretVerifyResult(resp, clearPin: false, lockGen: myLockGen)
             }
         }
     }
@@ -1564,6 +1884,7 @@ final class OPDCurtainLockController: NSObject {
         guard !ui.isVerifyingSecret, !ui.nativePassword.isEmpty else { return }
         let user = ui.username
         let pw = ui.nativePassword
+        let myLockGen = lockGeneration
         ui.isVerifyingSecret = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let resp = OPDUnlockDaemonClient.send([
@@ -1572,20 +1893,28 @@ final class OPDCurtainLockController: NSObject {
                 "password": pw,
             ])
             Task { @MainActor [weak self] in
-                self?.handleSecretVerifyResult(resp, clearPin: false, clearNative: true)
+                self?.handleSecretVerifyResult(resp, clearPin: false, clearNative: true, lockGen: myLockGen)
             }
         }
     }
 
-    private func handleSecretVerifyResult(_ resp: [String: Any]?, clearPin: Bool, clearNative: Bool = false) {
+    private func handleSecretVerifyResult(_ resp: [String: Any]?, clearPin: Bool, clearNative: Bool = false, lockGen: UInt64) {
+        guard self.lockGeneration == lockGen, self.isLocked else { return }
         if (resp?["ok"] as? Bool) == true {
             faceRamArmed = true
-            // Root opd-unlockd already deactivated curtain_lock on verify_pin/pattern/native success!
-            // Keep SwiftUI 100% frozen during 120Hz GPU spring fly-off (fields cleared in finalizeHideCurtain!).
-            unlockCommitState = .succeeded
             pendingFaceToken = 0
+            // Root opd-unlockd already deactivated curtain_lock on verify_pin/pattern/native success!
+            // If display turned off while RPC was in flight, dismiss immediately (never leave zombie curtain!).
+            if unlockCommitCoord.markRootAlreadyUnlocked(isScreenOff: powerState.screenOff) == .finalizeDismissImmediately {
+                logMetric("curtain_secret_unlock_ok_screenoff_dismiss")
+                completeUnlockDismissAlreadyClearedInDaemon()
+                return
+            }
+            // Keep SwiftUI 100% frozen during 120Hz GPU spring fly-off (fields cleared in finalizeHideCurtain!).
             dragFrameIntervalsMs.removeAll(keepingCapacity: true)
             releaseStartMonoMs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000
+            flyOutStiffness = 380.0
+            flyOutDamping = 39.0
             springVelocity = -2100.0
             _ = powerState.onFaceVerified()
             _ = powerState.onSwipeDragBegan()
@@ -1673,9 +2002,10 @@ final class OPDCurtainLockController: NSObject {
             return self.powerState.phase == .lockedCoverSheet && !self.ui.showPinDrawer
         }
         cv.onTouchPing = { [weak self] in self?.pingCurtainTouchAsync() }
-        cv.onSwipeDragBegan = { [weak self] t in self?.handleSwipeDragBegan(at: t) }
+        cv.onSwipeDragBegan = { [weak self] t, src in self?.handleSwipeDragBegan(at: t, source: src) }
         cv.onSwipeDragMoved = { [weak self] dy, t in self?.handleSwipeDragMoved(rawDy: dy, at: t) }
-        cv.onSwipeDragEnded = { [weak self] dy, t in self?.handleSwipeDragEnded(rawDy: dy, at: t) }
+        cv.onSwipeDragEnded = { [weak self] dy, t, src, cancelled in self?.handleSwipeDragEnded(rawDy: dy, at: t, source: src, cancelled: cancelled) }
+        cv.onBottomBezelSwipeCommit = { [weak self] dy, t in self?.handleBottomBezelSwipeCommit(dy: dy, at: t) }
         cv.onSwipeUpToPin = { [weak self] in
             guard let self else { return }
             self.pingCurtainTouchAsync()
@@ -1736,25 +2066,39 @@ final class OPDCurtainLockController: NSObject {
         )
         cv.mountCoverSheet(coverView)
         win.contentView = cv
-        win.onDirectTouchEvent = { [weak cv] event in
-            cv?.handleWindowDirectTouchEvent(event) ?? false
+        win.shouldSwallowPointerEvent = { [weak cv] event in
+            cv?.shouldSwallowAppKitPointerEvent(event) ?? false
         }
         self.window = win
         self.canvas = cv
     }
 
+    private func resolveCurrentBuiltinScreenFrame() -> NSRect {
+        let builtinId = opdResolveBuiltinDisplayID()
+        let scrFrame = opdBuiltinNSScreen()?.frame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
+        let cgBounds = CGDisplayBounds(builtinId)
+        if cgBounds.width >= 320 && cgBounds.height >= 320 {
+            if abs(cgBounds.width - scrFrame.width) > 1.0 || abs(cgBounds.height - scrFrame.height) > 1.0 {
+                // Immediately after SLSSetDisplayRotation, CGDisplayBounds already reflects the new
+                // orientation while NSScreen.screens may still lag by 1-2 frames!
+                return NSRect(origin: scrFrame.origin, size: cgBounds.size)
+            }
+        }
+        return scrFrame
+    }
+
     private func fitWindowToBuiltinScreen(_ win: NSWindow) {
-        let f = opdBuiltinNSScreen()?.frame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
+        let f = resolveCurrentBuiltinScreenFrame()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         win.setFrame(f, display: true, animate: false)
         canvas?.frame = NSRect(origin: .zero, size: f.size)
-        canvas?.applyCroppedWallpaper()
+        canvas?.syncSubtreeFrames()
         CATransaction.commit()
     }
 
     private func fitRotationBackdropWindow() {
-        let f = opdBuiltinNSScreen()?.frame ?? NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
+        let f = resolveCurrentBuiltinScreenFrame()
         let r = OPDCurtainRotationShield.backdropRect(
             originX: Double(f.origin.x),
             originY: Double(f.origin.y),
@@ -1763,17 +2107,27 @@ final class OPDCurtainLockController: NSObject {
         )
         let rect = NSRect(x: r.x, y: r.y, width: r.width, height: r.height)
         if rotationBackdropWindow == nil {
-            let bg = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+            let bg = OPDUncroppedBackdropWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
             bg.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 9)
             bg.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
             bg.isOpaque = true
-            bg.backgroundColor = .black
+            bg.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.15, alpha: 1.0)
             bg.hasShadow = false
             bg.ignoresMouseEvents = true
             bg.isReleasedWhenClosed = false
+            let view = OPDCurtainBackdropView(frame: NSRect(origin: .zero, size: rect.size))
+            view.setWallpaperCG(canvas?.sourceWallpaperCG)
+            view.setStaticBlack(powerState.screenOff)
+            bg.contentView = view
             rotationBackdropWindow = bg
+            rotationBackdropView = view
         } else {
-            rotationBackdropWindow?.setFrame(rect, display: false, animate: false)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            rotationBackdropWindow?.setFrame(rect, display: true, animate: false)
+            rotationBackdropView?.frame = NSRect(origin: .zero, size: rect.size)
+            rotationBackdropView?.layout()
+            CATransaction.commit()
         }
     }
 
@@ -1820,7 +2174,8 @@ final class OPDCurtainLockController: NSObject {
                 guard let self, self.isLocked, let win = self.window else { return }
                 self.fitRotationBackdropWindow()
                 self.fitWindowToBuiltinScreen(win)
-                if self.powerState.phase != .dragging &&
+                if !self.rotationTransitionActive &&
+                   self.powerState.phase != .dragging &&
                    self.powerState.phase != .animatingOut &&
                    self.powerState.phase != .animatingBack {
                     self.rotationBackdropWindow?.order(.below, relativeTo: win.windowNumber)
@@ -1860,7 +2215,10 @@ final class OPDCurtainLockController: NSObject {
 
     // Iron Rule #6: Block Cmd+Tab, Cmd+Space, Cmd+Q, Mission Control, Dock, Menu Bar while locked.
     private func installInputEscapeShield() {
-        savedPresentationOptions = NSApp.presentationOptions
+        if !inputEscapeShieldInstalled {
+            savedPresentationOptions = NSApp.presentationOptions
+            inputEscapeShieldInstalled = true
+        }
         NSApp.presentationOptions = [
             .disableProcessSwitching,
             .disableForceQuit,
@@ -1891,20 +2249,37 @@ final class OPDCurtainLockController: NSObject {
                 if fl.contains(.maskAlternate) { mods.insert(.option) }
                 if fl.contains(.maskShift)     { mods.insert(.shift) }
                 if OPDCurtainShortcutFilter.shouldSwallow(keyCode: code, modifiers: mods) {
+                    if OPDCurtainShortcutFilter.isBottomBezelUnlockKey(keyCode: code, modifiers: mods),
+                       let refcon {
+                        let ctrl = Unmanaged<OPDCurtainLockController>.fromOpaque(refcon).takeUnretainedValue()
+                        Task { @MainActor in
+                            ctrl.handleBottomBezelUnlockKeyIfEligible()
+                        }
+                    }
                     return nil // Swallow system shortcut cleanly
                 }
             }
             return Unmanaged.passUnretained(event)
         }
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        if let tap = CGEvent.tapCreate(
+        // Prefer .cghidEventTap so system-level hotkeys (Cmd+Opt+D Dock toggle, F3 Mission Control)
+        // are intercepted before WindowServer/Dock; gracefully fall back to .cgSessionEventTap.
+        let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: selfPtr
+        ) ?? CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: mask,
             callback: callback,
             userInfo: selfPtr
-        ) {
+        )
+        if let tap {
             let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
@@ -1923,7 +2298,10 @@ final class OPDCurtainLockController: NSObject {
             eventTap = nil
             eventTapSource = nil
         }
-        NSApp.presentationOptions = savedPresentationOptions
+        if inputEscapeShieldInstalled {
+            NSApp.presentationOptions = savedPresentationOptions
+            inputEscapeShieldInstalled = false
+        }
     }
 
     private func applyStatusSnapshot(_ resp: [String: Any]?) {
@@ -1951,6 +2329,7 @@ final class OPDCurtainLockController: NSObject {
             Task { @MainActor [weak self] in
                 guard let self, self.lockGeneration == myLockGen, self.isLocked else { return }
                 self.canvas?.setWallpaperImage(img)
+                self.rotationBackdropView?.setWallpaperCG(self.canvas?.sourceWallpaperCG)
             }
         }
     }

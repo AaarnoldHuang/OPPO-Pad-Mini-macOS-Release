@@ -512,11 +512,16 @@ final class OPDFaceEnrollSessionController: NSObject, ObservableObject, AVCaptur
                 try inPipe.fileHandleForWriting.write(contentsOf: hdrData)
                 try inPipe.fileHandleForWriting.write(contentsOf: bgrData)
             } catch {
+                try? outPipe.fileHandleForReading.close()
+                self.handleWorkerFatalError(gen: myGen, message: "面容识别进程已断开，请重新开始录入")
                 return
             }
 
-            guard let line = self.readLineFromWorker(outPipe: outPipe),
-                  self.currentGen() == myGen,
+            guard let line = self.readLineFromWorker(outPipe: outPipe) else {
+                self.handleWorkerFatalError(gen: myGen, message: "面容识别进程意外退出，请重新开始录入")
+                return
+            }
+            guard self.currentGen() == myGen,
                   let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (obj["ok"] as? Bool) == true else {
@@ -561,6 +566,27 @@ final class OPDFaceEnrollSessionController: NSObject, ObservableObject, AVCaptur
             return nil
         }
         return line
+    }
+
+    // Called on ipcQueue if opd-face-worker crashes or closes stdout/stdin mid-enrollment:
+    // stop spinning immediately under busyLock, tear down camera/worker, and surface a recoverable UI error.
+    private func handleWorkerFatalError(gen myGen: UInt64, message: String) {
+        busyLock.lock()
+        let stillCurrent = (sessionGen == myGen)
+        if stillCurrent {
+            active = false
+        }
+        busyLock.unlock()
+        guard stillCurrent else { return }
+        terminateWorkerNow()
+        videoQueue.async { [weak self] in
+            self?.captureSession.stopRunning()
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.currentGen() == myGen else { return }
+            self.isCameraRunning = false
+            self.cameraError = message
+        }
     }
 
     private func handleObservationOnMain(_ obs: OPDFaceEnrollObservation, gen myGen: UInt64) {

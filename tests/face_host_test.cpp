@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 using namespace opd_face;
@@ -493,11 +494,9 @@ static void testFaceVaultAndRamSession() {
 
 static void testCurtainPolicyAndIronRules() {
     using namespace opd_curtain;
-    CurtainConfig cfg;
-    cfg.autoScreenOffSec = 12ULL;
-    cfg.maxSleepNoPinMs = 4ULL * 3600ULL * 1000ULL;
-    cfg.faceTokenTtlMs = 30000ULL;
-    cfg.maxConsecFaceFails = 5u;
+    CurtainConfig cfg; // uses exact defaults: 12s autoScreenOff, 4h maxSleep, 35s kFaceVerifiedTokenTtlMs, 5 fails
+    CHECK(cfg.faceTokenTtlMs == kFaceVerifiedTokenTtlMs && cfg.faceTokenTtlMs == 35000ULL,
+          "default server faceTokenTtlMs is 35s");
 
     CurtainPolicy pol(cfg);
     CHECK(!pol.isActive(), "curtain starts inactive");
@@ -518,8 +517,11 @@ static void testCurtainPolicyAndIronRules() {
     pol.onScreenOff();
     CHECK(!pol.consumeFaceVerifiedToken(tok2, 20500ULL), "screenOff immediately invalidates face token");
 
-    const uint64_t tok3 = pol.issueFaceVerifiedToken(30000ULL, 0x87654321ULL);
-    CHECK(!pol.consumeFaceVerifiedToken(tok3, 65000ULL), "token expires at exact 35s server TTL");
+    // Exact 35s server TTL boundary: +34999ms valid, +35000ms expired
+    const uint64_t tok3a = pol.issueFaceVerifiedToken(30000ULL, 0x87654321ULL);
+    CHECK(pol.consumeFaceVerifiedToken(tok3a, 64999ULL), "token valid at +34999ms (< 35s TTL)");
+    const uint64_t tok3b = pol.issueFaceVerifiedToken(30000ULL, 0x87654322ULL);
+    CHECK(!pol.consumeFaceVerifiedToken(tok3b, 65000ULL), "token expires at exact +35000ms server TTL");
     CHECK(pol.issueFaceVerifiedToken(30000ULL, 0ULL) == 0ULL, "CSPRNG nonce=0 fails closed");
     CHECK(pol.secondsUntilAutoScreenOff(5ULL, 5ULL, 5ULL, 15000ULL) == 7ULL, "secondsUntilAutoScreenOff exact");
 
@@ -577,6 +579,25 @@ int main() {
     testTemplateFileValidation();
     testFaceVaultAndRamSession();
     testCurtainPolicyAndIronRules();
+
+    // [D2] NaN / Inf rejection in decodeYuNetOutputs & estimateSimilarityTransform5 (prevents std::sort UB!)
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        std::vector<float> cls(4, 0.0f), obj(4, 0.0f), bbox(16, 0.0f), kps(40, 0.0f);
+        cls[0] = qnan; obj[0] = 0.9f;
+        cls[1] = 0.9f; obj[1] = qnan;
+        cls[2] = 0.95f; obj[2] = 0.95f; bbox[8] = pinf;
+        cls[3] = 0.95f; obj[3] = 0.95f; kps[30] = qnan;
+        opd_face::YuNetScaleOutputs scales[3] = {};
+        scales[0] = { 16, cls.data(), obj.data(), bbox.data(), kps.data() };
+        auto dets = opd_face::decodeYuNetOutputs(scales, 32, 32, 0.5f, 0.3f, 10);
+        CHECK(dets.empty(), "[D2] decodeYuNetOutputs rejects NaN/Inf scores, bboxes, and landmarks");
+
+        float badLm[5][2] = { {qnan, 10}, {20, 10}, {15, 20}, {12, 30}, {18, 30} };
+        auto simBad = opd_face::estimateSimilarityTransform5(badLm);
+        CHECK(!simBad.valid, "[D2] estimateSimilarityTransform5 rejects NaN landmarks");
+    }
 
     std::printf("face_host_test: PASS=%d FAIL=%d\n", gPass, gFail);
     return (gFail == 0) ? 0 : 1;

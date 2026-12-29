@@ -156,14 +156,16 @@ inline bool deleteFaceVault() {
     return (unlink(kFaceVaultPath) == 0 || errno == ENOENT);
 }
 
-inline bool faceAssetsReady() {
+inline bool faceAssetsReady(bool requireLiveness = true) {
     if (access(kFaceWorkerPath, X_OK) != 0) return false;
     std::string yunet = std::string(kFaceModelsDir) + "/yunet.mnn";
     std::string sface = std::string(kFaceModelsDir) + "/sface.mnn";
-    std::string live  = std::string(kFaceModelsDir) + "/minifasnet.mnn";
-    return access(yunet.c_str(), R_OK) == 0 &&
-           access(sface.c_str(), R_OK) == 0 &&
-           access(live.c_str(), R_OK) == 0;
+    if (access(yunet.c_str(), R_OK) != 0 || access(sface.c_str(), R_OK) != 0) return false;
+    if (requireLiveness) {
+        std::string live = std::string(kFaceModelsDir) + "/minifasnet.mnn";
+        if (access(live.c_str(), R_OK) != 0) return false;
+    }
+    return true;
 }
 
 inline opd_unlock::LockoutState loadLockout() {

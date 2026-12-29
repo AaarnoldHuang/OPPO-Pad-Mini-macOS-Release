@@ -438,7 +438,10 @@ static void startFaceScanOnMain(OPDUnlockMechCtx *m, const char *reason) {
                     }
                 });
             } else {
-                if (!stillArmed || errCode == "face_requires_pin_first") {
+                if (errCode == "system_password_changed") {
+                    m->faceRamArmed = false;
+                    pushFaceState(m, @"need_pin", @"系统密码已变更，请输入系统登录密码");
+                } else if (!stillArmed || errCode == "face_requires_pin_first") {
                     m->faceRamArmed = false;
                     pushFaceState(m, @"need_pin", @"需输入 PIN 以重新启用面容");
                 } else if (errCode == "locked_out") {

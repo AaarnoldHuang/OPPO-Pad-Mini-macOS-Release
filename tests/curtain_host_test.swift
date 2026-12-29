@@ -156,6 +156,303 @@ struct CurtainHostTest {
         check(bgP.minY - shiftUp <= 0 && bgP.maxY - shiftUp >= 672 && bgP.minX <= 0 && bgP.maxX >= 1008,
               "rotation shield covers landscape even under top-left WindowServer shift (-336)")
 
+        // 7. 120Hz hardware direct-touch swipe tracker (OPDCurtainTouchTracker)
+        var tt = OPDCurtainTouchTracker()
+
+        // 7a. Full-screen 1-finger upward swipe starting from middle of portrait screen (840x1260)
+        let aDown = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 1, normX: 0.50, normY: 0.60)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 10.000,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        check(aDown == .ping && tt.isFingerDown && !tt.isSwipeEngaged, "touchdown pings without engaging swipe yet")
+        // Small jitter (-4pt) stays unengaged so taps on buttons never hijack
+        let aJitter = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 1, normX: 0.50, normY: 0.597)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 10.008,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        check(aJitter == .none && !tt.isSwipeEngaged, "4pt micro-jitter does not engage swipe")
+        // Clear upward drag (-25pt) engages 1:1 drag immediately and suppresses AppKit click
+        let aBegan = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 1, normX: 0.50, normY: 0.58)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 10.016,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        if case .dragBegan(let dy, _) = aBegan {
+            check(dy < -20.0 && tt.isSwipeEngaged && tt.shouldSuppressAppKitClick(at: 10.016),
+                  "upward drag engages 1:1 tracking and suppresses AppKit click")
+        } else {
+            check(false, "expected dragBegan, got \(aBegan)")
+        }
+        // Further upward move (-252pt) streams live dy at 120Hz
+        let aMoved = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 1, normX: 0.51, normY: 0.40)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 10.048,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        if case .dragMoved(let dy, _) = aMoved {
+            check(dy < -240.0 && dy > -265.0, "120Hz dragMoved reports exact -252pt upward delta (got \(dy))")
+        } else {
+            check(false, "expected dragMoved, got \(aMoved)")
+        }
+        // Lift -> dragEnded with full dy, clears finger state, briefly suppresses synthetic AppKit mouseUp
+        let aUp = tt.processFrame(
+            contacts: [], cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 10.056,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        if case .dragEnded(let dy, _, let cancelled) = aUp {
+            check(!cancelled && dy < -240.0 && !tt.isFingerDown && !tt.isSwipeEngaged &&
+                  tt.shouldSuppressAppKitClick(at: 10.10) && !tt.shouldSuppressAppKitClick(at: 10.30),
+                  "lift emits final dy, resets state cleanly, and briefly suppresses synthetic click")
+        } else {
+            check(false, "expected dragEnded, got \(aUp)")
+        }
+
+        // 7b. Horizontal drag does NOT hijack swipe; pure tap lifts cleanly with .none
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 2, normX: 0.40, normY: 0.50)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 11.000,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        let aHoriz = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 2, normX: 0.55, normY: 0.49)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 11.030,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        let aHorizUp = tt.processFrame(
+            contacts: [], cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 11.050,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        check(aHoriz == .none && aHorizUp == .none && !tt.isSwipeEngaged, "horizontal motion does not hijack curtain swipe")
+
+        // 7c. Multi-finger (2 fingers) cancels active drag and NEVER stalls subsequent 1-finger swipe
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 3, normX: 0.50, normY: 0.70)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.000,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 3, normX: 0.50, normY: 0.65)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.020,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        let a2f = tt.processFrame(
+            contacts: [
+                OPDCurtainTouchSample(contactID: 3, normX: 0.50, normY: 0.64),
+                OPDCurtainTouchSample(contactID: 4, normX: 0.60, normY: 0.64),
+            ],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.030,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        if case .dragEnded(let dy, _, let cancelled) = a2f {
+            check(cancelled && dy < -50.0 && !tt.isSwipeEngaged,
+                  "[OPEN-B] 2nd finger cancels active drag cleanly without 0.2x teleport (dy=\(dy))")
+        } else {
+            check(false, "expected cancelled dragEnded on 2nd finger, got \(a2f)")
+        }
+        // Remaining 1 finger still down waits for all-lift, then full lift unlocks next swipe cleanly
+        let aWait = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 3, normX: 0.50, normY: 0.50)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.050,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        _ = tt.processFrame(
+            contacts: [], cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.070,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        let aNext = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 5, normX: 0.50, normY: 0.70)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.200,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        check(aWait == .none && aNext == .ping, "after multi-finger lift, next 1-finger swipe works with zero stall")
+        _ = tt.processFrame(
+            contacts: [], cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.220,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+
+        // 7c2. [OPEN-B] Contact-ID swap mid-engaged swipe without intervening 0-contact frame MUST emit
+        //      cancelled dragEnded (never leaving controller wedged in .dragging!) and wait for all-lift.
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 21, normX: 0.50, normY: 0.70)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.500,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 21, normX: 0.50, normY: 0.62)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.520,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        let aSwap = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 22, normX: 0.50, normY: 0.60)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.530,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        if case .dragEnded(let dy, _, let cancelled) = aSwap {
+            check(cancelled && dy < -90.0 && !tt.isSwipeEngaged,
+                  "[OPEN-B] contact-ID swap mid-drag emits cancelled dragEnded with real dy (no stuck .dragging)")
+        } else {
+            check(false, "expected cancelled dragEnded on contact-ID swap, got \(aSwap)")
+        }
+        _ = tt.processFrame(
+            contacts: [], cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 12.550,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+
+        // 7d. Locked cover sheet (not yet verified) swipe up reveals PIN drawer
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 6, normX: 0.50, normY: 0.80)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 13.000,
+            canSwipeUnlock: false, canSwipeUpToPin: true
+        )
+        let aPin = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 6, normX: 0.50, normY: 0.74)],
+            cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 13.040,
+            canSwipeUnlock: false, canSwipeUpToPin: true
+        )
+        check(aPin == .revealPinDrawer, "unverified cover sheet upward swipe reveals PIN drawer")
+        _ = tt.processFrame(
+            contacts: [], cancelled: false, screenWidth: 840, screenHeight: 1260, timeSec: 13.060,
+            canSwipeUnlock: false, canSwipeUpToPin: false
+        )
+
+        // 7e. Bottom-bezel kernel cutoff: 1-finger upward swipe starting in bottom 6.5% bezel cancelled by
+        //     kernel directEdgeZone==1 commits 120Hz unlock directly (or reveals PIN drawer if unverified),
+        //     while a horizontal bottom-edge swipe or tap does NOT false-commit!
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 7, normX: 0.50, normY: 0.985)],
+            cancelled: false, screenWidth: 1260, screenHeight: 840, timeSec: 14.000,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        let aBezelBegan = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 7, normX: 0.50, normY: 0.970)],
+            cancelled: false, screenWidth: 1260, screenHeight: 840, timeSec: 14.012,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        let aBezelCancel = tt.processFrame(
+            contacts: [], cancelled: true, screenWidth: 1260, screenHeight: 840, timeSec: 14.020,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        if case .dragBegan = aBezelBegan, case .bottomBezelSwipeUpCommit(let dy, _) = aBezelCancel {
+            check(dy <= -10.0 && tt.hasRecentBottomEdgeCutoff(at: 14.15) && !tt.hasRecentBottomEdgeCutoff(at: 15.0),
+                  "bottom-bezel kernel cancel after upward swipe commits unlock immediately and flags cutoff")
+        } else {
+            check(false, "expected bottomBezelSwipeUpCommit, got began=\(aBezelBegan) cancel=\(aBezelCancel)")
+        }
+
+        // 7f. Bottom-bezel kernel cancel when NOT verified yet reveals PIN drawer cleanly
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 8, normX: 0.50, normY: 0.985)],
+            cancelled: false, screenWidth: 1260, screenHeight: 840, timeSec: 15.000,
+            canSwipeUnlock: false, canSwipeUpToPin: true
+        )
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 8, normX: 0.50, normY: 0.970)],
+            cancelled: false, screenWidth: 1260, screenHeight: 840, timeSec: 15.012,
+            canSwipeUnlock: false, canSwipeUpToPin: true
+        )
+        let aBezelPin = tt.processFrame(
+            contacts: [], cancelled: true, screenWidth: 1260, screenHeight: 840, timeSec: 15.020,
+            canSwipeUnlock: false, canSwipeUpToPin: true
+        )
+        check(aBezelPin == .revealPinDrawer, "unverified bottom-bezel upward cutoff reveals PIN drawer")
+
+        // 7g. Horizontal bottom-bezel swipe cancelled by kernel does NOT false-commit unlock!
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 9, normX: 0.40, normY: 0.985)],
+            cancelled: false, screenWidth: 1260, screenHeight: 840, timeSec: 16.000,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        _ = tt.processFrame(
+            contacts: [OPDCurtainTouchSample(contactID: 9, normX: 0.50, normY: 0.974)],
+            cancelled: false, screenWidth: 1260, screenHeight: 840, timeSec: 16.016,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        let aBezelHoriz = tt.processFrame(
+            contacts: [], cancelled: true, screenWidth: 1260, screenHeight: 840, timeSec: 16.024,
+            canSwipeUnlock: true, canSwipeUpToPin: false
+        )
+        check(aBezelHoriz == .none, "horizontal bottom-bezel swipe never false-commits unlock")
+
+        // 8. Bottom-bezel unlock hotkey detection & Dock auto-hide guard policy
+        check(OPDCurtainShortcutFilter.isBottomBezelUnlockKey(
+                keyCode: OPDCurtainShortcutFilter.kVKF3, modifiers: []),
+              "F3 recognized as bottom-bezel Mission Control hotkey")
+        check(OPDCurtainShortcutFilter.isBottomBezelUnlockKey(
+                keyCode: OPDCurtainShortcutFilter.kVKUpArrow, modifiers: [.control]),
+              "Ctrl+Up recognized as bottom-bezel Mission Control hotkey")
+        check(OPDCurtainShortcutFilter.isBottomBezelUnlockKey(
+                keyCode: OPDCurtainShortcutFilter.kVKD, modifiers: [.command, .option]),
+              "Cmd+Opt+D recognized as bottom-bezel Dock toggle hotkey")
+        check(!OPDCurtainShortcutFilter.isBottomBezelUnlockKey(
+                keyCode: OPDCurtainShortcutFilter.kVKD, modifiers: [.command]),
+              "plain Cmd+D is NOT treated as bottom-bezel hotkey")
+        check(OPDCurtainDockGuardPolicy.targetAutoHideToRestore(wasAutoHide: false, nowAutoHide: true) == false,
+              "Dock autohide accidentally flipped false->true during lock restores to false")
+        check(OPDCurtainDockGuardPolicy.targetAutoHideToRestore(wasAutoHide: true, nowAutoHide: false) == true,
+              "Dock autohide accidentally flipped true->false during lock restores to true")
+        check(OPDCurtainDockGuardPolicy.targetAutoHideToRestore(wasAutoHide: false, nowAutoHide: false) == nil,
+              "unchanged Dock autohide requires no restore write")
+        check(OPDCurtainDockGuardPolicy.targetAutoHideToRestore(wasAutoHide: nil, nowAutoHide: true) == nil,
+              "missing pre-lock snapshot never overwrites user Dock setting")
+
+        // 9. [OPEN-1] Red->Green: OPDCurtainFaceScanCoordinator MUST NOT wedge isInFlight on screenOff
+        var scanCoord = OPDCurtainFaceScanCoordinator()
+        guard let t1 = scanCoord.beginScan(isHardwareWake: true) else {
+            check(false, "initial hw_wake scan must start")
+            exit(1)
+        }
+        check(scanCoord.isInFlight, "scan 1 is in flight")
+        // Display turns off while scan 1 is in flight -> invalidates cancelGen without leaking slot
+        scanCoord.invalidateActiveScan()
+        check(scanCoord.isInFlight, "slot stays occupied while cancelled RPC drains")
+        // Fast wake before cancelled RPC returns -> queues 1 pending wake retry
+        check(scanCoord.beginScan(isHardwareWake: true) == nil, "wake while draining queues retry instead of overlapping")
+        // Cancelled RPC finally returns -> MUST release isInFlight AND trigger queued wake retry!
+        let d1 = scanCoord.completeScan(t1, canRetryNow: true)
+        check(!scanCoord.isInFlight && !d1.isCurrentValid && d1.shouldStartWakeRetry,
+              "[OPEN-1] cancelled RPC clears inFlight slot and launches queued hw_wake retry")
+        // Retry scan starts and completes validly
+        guard let t2 = scanCoord.beginScan(isHardwareWake: false) else {
+            check(false, "retry scan must start after cancelled RPC released slot")
+            exit(1)
+        }
+        let d2 = scanCoord.completeScan(t2, canRetryNow: true)
+        check(!scanCoord.isInFlight && d2.isCurrentValid && !d2.shouldStartWakeRetry,
+              "retry scan completes validly with clean slot")
+
+        // 10. [OPEN-2] Red->Green: OPDCurtainUnlockCommitCoordinator prevents zombie curtain on screenOff races
+        var uc = OPDCurtainUnlockCommitCoordinator()
+        // Path A: screenOff arrives while curtain_unlock RPC is still in flight -> root commits -> MUST dismiss immediately!
+        uc.beginRpc()
+        check(uc.onScreenOff() == .none && uc.state == .pending && uc.waitingAtTop,
+              "screenOff during pending curtain_unlock keeps waitingAtTop armed")
+        check(uc.onRpcReply(ok: true, isScreenOff: true, isAnimatingOut: false) == .finalizeDismissImmediately,
+              "[OPEN-2 Path A] root curtain_unlock success after screenOff dismisses immediately (no zombie lock)")
+        // Path A2: screenOff arrives AFTER root already confirmed curtain_unlock (during 220ms fly-off)
+        uc.reset()
+        uc.beginRpc()
+        check(uc.onRpcReply(ok: true, isScreenOff: false, isAnimatingOut: true) == .none,
+              "normal RPC success lets 120Hz fly-off finish")
+        check(uc.onScreenOff() == .finalizeDismissImmediately,
+              "[OPEN-2 Path A2] screenOff during post-commit fly-off dismisses immediately")
+        // Path A3: screenOff arrives during pending curtain_unlock and root rejects -> resets cleanly, stays locked
+        uc.reset()
+        uc.beginRpc()
+        _ = uc.onScreenOff()
+        check(uc.onRpcReply(ok: false, isScreenOff: true, isAnimatingOut: false) == .none && uc.state == .none,
+              "rejected curtain_unlock after screenOff resets cleanly without bounce")
+        // Path B: verify_pin/pattern/native succeeded in root while screenOff happened -> MUST dismiss immediately!
+        uc.reset()
+        check(uc.markRootAlreadyUnlocked(isScreenOff: true) == .finalizeDismissImmediately,
+              "[OPEN-2 Path B] root secret unlock racing screenOff dismisses immediately")
+        uc.reset()
+        check(uc.markRootAlreadyUnlocked(isScreenOff: false) == .none,
+              "normal root secret unlock runs 120Hz fly-off")
+        check(uc.onScreenOff() == .finalizeDismissImmediately,
+              "[OPEN-2 Path B2] screenOff during post-PIN fly-off dismisses immediately")
+
         print("curtain_host_test: PASS=\(gPass) FAIL=\(gFail)")
         exit(gFail == 0 ? 0 : 1)
     }

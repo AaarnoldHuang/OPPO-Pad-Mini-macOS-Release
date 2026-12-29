@@ -232,16 +232,24 @@ inline std::vector<FaceBox> decodeYuNetOutputs(const YuNetScaleOutputs scales[3]
         for (int r = 0; r < rows; ++r) {
             for (int c = 0; c < cols; ++c) {
                 const size_t idx = static_cast<size_t>(r) * cols + c;
-                float clsScore = std::clamp(sc.cls[idx], 0.0f, 1.0f);
-                float objScore = std::clamp(sc.obj[idx], 0.0f, 1.0f);
+                const float rawCls = sc.cls[idx];
+                const float rawObj = sc.obj[idx];
+                if (!std::isfinite(rawCls) || !std::isfinite(rawObj)) continue;
+                float clsScore = std::clamp(rawCls, 0.0f, 1.0f);
+                float objScore = std::clamp(rawObj, 0.0f, 1.0f);
                 float score = std::sqrt(clsScore * objScore);
-                if (score < scoreThresh) continue;
+                if (!(score >= scoreThresh)) continue;
 
                 const float strideF = static_cast<float>(sc.stride);
-                const float cx = (static_cast<float>(c) + sc.bbox[idx * 4u + 0u]) * strideF;
-                const float cy = (static_cast<float>(r) + sc.bbox[idx * 4u + 1u]) * strideF;
-                const float bw = std::exp(std::clamp(sc.bbox[idx * 4u + 2u], -20.0f, 20.0f)) * strideF;
-                const float bh = std::exp(std::clamp(sc.bbox[idx * 4u + 3u], -20.0f, 20.0f)) * strideF;
+                const float b0 = sc.bbox[idx * 4u + 0u];
+                const float b1 = sc.bbox[idx * 4u + 1u];
+                const float b2 = sc.bbox[idx * 4u + 2u];
+                const float b3 = sc.bbox[idx * 4u + 3u];
+                if (!std::isfinite(b0) || !std::isfinite(b1) || !std::isfinite(b2) || !std::isfinite(b3)) continue;
+                const float cx = (static_cast<float>(c) + b0) * strideF;
+                const float cy = (static_cast<float>(r) + b1) * strideF;
+                const float bw = std::exp(std::clamp(b2, -20.0f, 20.0f)) * strideF;
+                const float bh = std::exp(std::clamp(b3, -20.0f, 20.0f)) * strideF;
 
                 FaceBox fb;
                 fb.x = cx - bw * 0.5f;
@@ -249,10 +257,18 @@ inline std::vector<FaceBox> decodeYuNetOutputs(const YuNetScaleOutputs scales[3]
                 fb.w = bw;
                 fb.h = bh;
                 fb.score = score;
+                bool kpsFinite = true;
                 for (int k = 0; k < 5; ++k) {
-                    fb.landmarks[k][0] = (sc.kps[idx * 10u + k * 2u + 0u] + static_cast<float>(c)) * strideF;
-                    fb.landmarks[k][1] = (sc.kps[idx * 10u + k * 2u + 1u] + static_cast<float>(r)) * strideF;
+                    const float kx = sc.kps[idx * 10u + k * 2u + 0u];
+                    const float ky = sc.kps[idx * 10u + k * 2u + 1u];
+                    if (!std::isfinite(kx) || !std::isfinite(ky)) {
+                        kpsFinite = false;
+                        break;
+                    }
+                    fb.landmarks[k][0] = (kx + static_cast<float>(c)) * strideF;
+                    fb.landmarks[k][1] = (ky + static_cast<float>(r)) * strideF;
                 }
+                if (!kpsFinite) continue;
                 candidates.push_back(fb);
             }
         }
@@ -304,6 +320,10 @@ inline SimilarityTransform2x3 estimateSimilarityTransform5(const float src[5][2]
     double srcMean[2] = {0.0, 0.0};
     double dstMean[2] = {0.0, 0.0};
     for (int i = 0; i < 5; ++i) {
+        if (!std::isfinite(src[i][0]) || !std::isfinite(src[i][1]) ||
+            !std::isfinite(dst[i][0]) || !std::isfinite(dst[i][1])) {
+            return out;
+        }
         srcMean[0] += src[i][0];
         srcMean[1] += src[i][1];
         dstMean[0] += dst[i][0];
@@ -326,10 +346,10 @@ inline SimilarityTransform2x3 estimateSimilarityTransform5(const float src[5][2]
         C += qx * px + qy * py;
         S += qy * px - qx * py;
     }
-    if (varSrc < 1e-9) return out;
+    if (!(varSrc >= 1e-9)) return out;
 
     const double norm = std::hypot(C, S);
-    if (norm < 1e-9) return out;
+    if (!(norm >= 1e-9)) return out;
 
     const double cosT = C / norm;
     const double sinT = S / norm;

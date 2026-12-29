@@ -734,6 +734,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         OPDUnlockDaemonClient.primeCacheAsync()
+        OPDCurtainLockController.shared.attachTouchBridge(store.bridge)
         installStandardEditMenuIfNeeded()
         // Only the interactive Aqua session owns overlays. Reuse the keyboard's
         // secure-input/session watcher instead of scheduling another poll.
@@ -840,8 +841,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self.hudController?.showOrientation(deg: deg, locked: locked, lockToggleOnly: lockOnly)
         }
         store.onRotationWillChange = { [weak self] _, commit in
-            guard let self, let tc = self.transitionController else { commit(); return }
+            guard let self else { commit(); return }
             self.panelController?.hide()
+            if OPDCurtainLockController.shared.isLocked {
+                OPDCurtainLockController.shared.performLockedRotation(commit: commit)
+                return
+            }
+            guard let tc = self.transitionController else { commit(); return }
             tc.performTransition(commit: commit)
         }
         store.onStatusBarUpdate = { [weak self] mode in
@@ -1048,6 +1054,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
+            if OPDCurtainLockController.shared.isLocked {
+                OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
+            }
             self?.store.enhancements.updateProtection(true)
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
         }
