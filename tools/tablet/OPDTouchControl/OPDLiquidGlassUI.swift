@@ -741,9 +741,16 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.selectionBar.keyboard = kbd
         enhancements.register(store.selectionBar)
         focus.onInputProtectionChecked = { [weak enhancements] protected in
+            if OPDCurtainLockController.shared.isLocked {
+                enhancements?.updateProtection(true)
+                return
+            }
             enhancements?.updateProtection(protected)
         }
         focus.onScreenLockedDetected = { [weak self] in
+            if OPDCurtainLockController.shared.isLocked {
+                OPDCurtainLockController.shared.forceTeardownOnExternalHardLock()
+            }
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
         focus.onScreenUnlockedDetected = { [weak self] in
@@ -844,8 +851,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             self?.syncControlWidgets()
             enhancements.syncMode()
         }
-        store.onTogglePanel = { [weak self] _ in self?.togglePanel() }
-        store.onToggleKeyboard = { [weak self] in self?.kbdController?.toggle() }
+        store.onTogglePanel = { [weak self] _ in
+            if OPDCurtainLockController.shared.isLocked { return }
+            self?.togglePanel()
+        }
+        store.onToggleKeyboard = { [weak self] in
+            if OPDCurtainLockController.shared.isLocked { return }
+            self?.kbdController?.toggle()
+        }
         store.onLockScreen = { [weak self] in
             self?.store.enhancements.updateProtection(true)
             self?.panelController?.hide()
